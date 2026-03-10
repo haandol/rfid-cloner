@@ -35,6 +35,11 @@ from mfrc522 import MFRC522
 import RPi.GPIO as GPIO
 
 DEFAULT_KEY = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+ZERO_KEY = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+COMMON_KEYS = [
+    DEFAULT_KEY,
+    ZERO_KEY,
+]
 
 SECTORS = 16
 BLOCKS_PER_SECTOR = 4
@@ -82,17 +87,20 @@ def init_reader():
     def _write(addr, val):
         spi.xfer2([(addr << 1) & 0x7E, val])
 
+    def _enable_antenna():
+        tx = _read(0x14)
+        _write(0x14, tx | 0x03)
+        time.sleep(0.05)
+        tx = _read(0x14)
+        return tx, (tx & 0x03) == 0x03
+
     MAX_RETRIES = 3
     for attempt in range(1, MAX_RETRIES + 1):
         _write(0x01, 0x0F)
         time.sleep(0.1)
 
-        tx = _read(0x14)
-        _write(0x14, tx | 0x03)
-        time.sleep(0.05)
-
-        tx = _read(0x14)
-        if (tx & 0x03) == 0x03:
+        tx, ok = _enable_antenna()
+        if ok:
             print(f"[OK] 안테나 활성화 (TxControl=0x{tx:02X})")
             break
         else:
@@ -114,18 +122,29 @@ def init_reader():
     _write(0x26, 0x07 << 4)
     spi.close()
 
-    # rfid_reader.py와 동일하게 MFRC522 객체 생성 후 즉시 안테나/게인만 보정한다.
-    # Reset() 호출은 환경에 따라 Request/Anticoll 응답을 불안정하게 만들 수 있다.
+    # MFRC522 객체 생성 후 라이브러리 init이 레지스터를 다시 바꿀 수 있으므로
+    # 안테나/게인을 다시 강제로 올리고, 필요하면 한 번 더 재초기화한다.
     reader = MFRC522()
     reader.spi.max_speed_hz = SPI_SPEED
-    reader.WriteReg(0x14, reader.ReadReg(0x14) | 0x03)
-    reader.WriteReg(0x26, 0x07 << 4)
 
-    tx = reader.ReadReg(0x14)
-    if (tx & 0x03) == 0x03:
+    def _repair_reader_antenna():
+        reader.WriteReg(0x14, reader.ReadReg(0x14) | 0x03)
+        reader.WriteReg(0x26, 0x07 << 4)
+        time.sleep(0.05)
+        tx = reader.ReadReg(0x14)
+        return tx, (tx & 0x03) == 0x03
+
+    tx, ok = _repair_reader_antenna()
+    if not ok:
+        reader = MFRC522()
+        reader.spi.max_speed_hz = SPI_SPEED
+        tx, ok = _repair_reader_antenna()
+
+    if ok:
         print(f"[OK] 라이브러리 init 후 안테나 활성 (TxControl=0x{tx:02X})")
     else:
-        print(f"[경고] 라이브러리 init 후 안테나 비활성 (TxControl=0x{tx:02X})")
+        print(f"[오류] 라이브러리 init 후 안테나 복구 실패 (TxControl=0x{tx:02X})")
+        sys.exit(1)
 
     return reader
 
@@ -159,12 +178,56 @@ def connect(reader, timeout_sec=None):
         time.sleep(0.02)
 
 
-def authenticate(reader, uid, block_num):
+def authenticate(reader, uid, block_num, key=None, auth_mode=None):
     trailer = (block_num // BLOCKS_PER_SECTOR) * BLOCKS_PER_SECTOR + 3
+    key = key or DEFAULT_KEY
+    auth_mode = auth_mode or reader.PICC_AUTHENT1A
     status = reader.Authenticate(
-        reader.PICC_AUTHENT1A, trailer, DEFAULT_KEY, uid
+        auth_mode, trailer, key, uid
     )
     return status == reader.MI_OK
+
+
+def iter_sector_auth_candidates(block_num, trailer_map=None):
+    """
+    섹터 trailer가 dump에 있으면 해당 Key A/Key B를 우선 시도하고,
+    실패 시 널리 쓰이는 공통 키를 fallback으로 시도한다.
+    """
+    sector = block_num // BLOCKS_PER_SECTOR
+    seen = set()
+    candidates = []
+
+    def add_candidate(auth_mode, key):
+        norm_key = tuple(int(x) & 0xFF for x in key)
+        token = (auth_mode, norm_key)
+        if token in seen:
+            return
+        seen.add(token)
+        candidates.append((auth_mode, list(norm_key)))
+
+    trailer = trailer_map.get(sector) if trailer_map else None
+    if trailer:
+        key_a = trailer[:6]
+        key_b = trailer[10:16]
+        add_candidate("A", key_a)
+        add_candidate("B", key_b)
+
+    for key in COMMON_KEYS:
+        add_candidate("A", key)
+        add_candidate("B", key)
+
+    return candidates
+
+
+def authenticate_any(reader, uid, block_num, trailer_map=None):
+    for auth_name, key in iter_sector_auth_candidates(block_num, trailer_map):
+        auth_mode = reader.PICC_AUTHENT1A if auth_name == "A" else reader.PICC_AUTHENT1B
+        if authenticate(reader, uid, block_num, key=key, auth_mode=auth_mode):
+            return True, auth_name, key
+        stop_auth(reader)
+        time.sleep(0.01)
+
+    return False, None, None
 
 
 def stop_auth(reader):
@@ -186,6 +249,8 @@ def recover_and_reselect(reader, expected_uid=None, retries=3):
 
     for _ in range(retries):
         status, _ = reader.Request(reader.PICC_REQIDL)
+        if status != reader.MI_OK and hasattr(reader, "PICC_REQALL"):
+            status, _ = reader.Request(reader.PICC_REQALL)
         if status != reader.MI_OK:
             time.sleep(0.02)
             continue
@@ -228,11 +293,16 @@ def _rc522_transceive(reader, data, bits=None):
     return status, back_data, back_bits
 
 
+def _append_crc(reader, data):
+    crc = reader.CalulateCRC(data)
+    return list(data) + crc
+
+
 def _halt_card(reader):
     """PICC_HALT(0x50, 0x00) 전송."""
     reader.WriteReg(0x0D, 0x00)
     tocard = getattr(reader, "MFRC522_ToCard", None) or getattr(reader, "ToCard", None)
-    tocard(0x0C, [0x50, 0x00])
+    tocard(0x0C, _append_crc(reader, [0x50, 0x00]))
 
 
 def detect_gen1a(reader):
@@ -261,14 +331,8 @@ def detect_gen1a(reader):
     return True
 
 
-def write_block0_gen1a(reader, data):
-    """
-    Gen1a 백도어를 이용하여 블록 0에 쓰기.
-    인증 없이 직접 PICC_WRITE(0xA0) 명령을 보낸다.
-
-    반환: True(성공) / False(실패)
-    """
-    # 1) HALT → 백도어 진입
+def _enter_gen1a_backdoor(reader):
+    """HALT -> 0x40(7bit) -> 0x43 순서로 Gen1a 백도어에 진입한다."""
     _halt_card(reader)
     time.sleep(0.01)
 
@@ -280,16 +344,35 @@ def write_block0_gen1a(reader, data):
     if status != reader.MI_OK:
         return False
 
-    # 2) PICC_WRITE(0xA0) + 블록 번호 0 전송
-    status, back_data, _ = _rc522_transceive(reader, [0xA0, 0x00])
+    return True
+
+
+def _enter_unlock40(reader):
+    """HALT -> 0x40(7bit) 순서로 Gen1/unlock40 세션에 진입한다."""
+    _halt_card(reader)
+    time.sleep(0.01)
+
+    status, _, _ = _rc522_transceive(reader, [0x40], bits=7)
+    return status == reader.MI_OK
+
+
+def write_block_gen1a(reader, block_num, data):
+    """
+    Gen1a 백도어를 이용하여 임의 블록에 쓰기.
+    인증 없이 직접 PICC_WRITE(0xA0) 명령을 보낸다.
+
+    반환: True(성공) / False(실패)
+    """
+    if not _enter_gen1a_backdoor(reader):
+        return False
+
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, [0xA0, block_num]))
     if status != reader.MI_OK:
         return False
-    # ACK(0x0A) 확인
     if not back_data or back_data[0] != 0x0A:
         return False
 
-    # 3) 16바이트 데이터 전송
-    status, back_data, _ = _rc522_transceive(reader, data)
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, data))
     if status != reader.MI_OK:
         return False
     if not back_data or back_data[0] != 0x0A:
@@ -298,27 +381,74 @@ def write_block0_gen1a(reader, data):
     return True
 
 
-def read_block0_gen1a(reader):
-    """
-    Gen1a 백도어를 이용하여 블록 0 읽기 (검증용).
-    """
-    _halt_card(reader)
-    time.sleep(0.01)
+def write_block0_gen1a(reader, data):
+    """Gen1a 백도어를 이용하여 블록 0에 쓴다."""
+    return write_block_gen1a(reader, 0, data)
 
-    status, _, _ = _rc522_transceive(reader, [0x40], bits=7)
+
+def write_block_gen1(reader, block_num, data):
+    """
+    Gen1(unlock40) raw write.
+    """
+    if not _enter_unlock40(reader):
+        return False
+
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, [0xA0, block_num]))
     if status != reader.MI_OK:
+        return False
+    if not back_data or back_data[0] != 0x0A:
+        return False
+
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, data))
+    if status != reader.MI_OK:
+        return False
+    if not back_data or back_data[0] != 0x0A:
+        return False
+
+    return True
+
+
+def read_block_gen1a(reader, block_num):
+    """
+    Gen1a 백도어를 이용하여 임의 블록을 읽는다.
+    """
+    if not _enter_gen1a_backdoor(reader):
         return None
 
-    status, _, _ = _rc522_transceive(reader, [0x43])
-    if status != reader.MI_OK:
-        return None
-
-    # PICC_READ(0x30) + 블록 0
-    status, back_data, _ = _rc522_transceive(reader, [0x30, 0x00])
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, [0x30, block_num]))
     if status != reader.MI_OK or not back_data:
         return None
 
     return back_data[:16]
+
+
+def read_block0_gen1a(reader):
+    """Gen1a 백도어를 이용하여 블록 0 읽기 (검증용)."""
+    return read_block_gen1a(reader, 0)
+
+
+def read_block_gen1(reader, block_num):
+    """
+    Gen1(unlock40) raw read.
+    """
+    if not _enter_unlock40(reader):
+        return None
+
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, [0x30, block_num]))
+    if status != reader.MI_OK or not back_data:
+        return None
+
+    return back_data[:16]
+
+
+def write_block_gen1_retry(reader, block_num, data, attempts=3):
+    for _ in range(attempts):
+        if write_block_gen1(reader, block_num, data):
+            verify = read_block_gen1(reader, block_num)
+            if block_equal(verify, data):
+                return True
+        time.sleep(0.03)
+    return False
 
 
 # ── 포맷 ──
@@ -544,8 +674,15 @@ def cmd_write(filename):
     source_uid = dump_obj.get("uid_hex", "unknown")
 
     writable = {}
+    trailer_map = {}
     for k, v in blocks.items():
         bnum = int(k)
+        if bnum in TRAILER_BLOCKS:
+            try:
+                trailer_map[bnum // BLOCKS_PER_SECTOR] = normalize_block_data(v)
+            except ValueError as e:
+                print(f"[오류] trailer 블록 {bnum}: {e}")
+                return
         if bnum in SKIP_BLOCKS:
             continue
         try:
@@ -583,6 +720,14 @@ def cmd_write(filename):
     target_uid = format_hex(uid)
     print(f"  대상 카드 UID: {target_uid}")
 
+    def reselect_current_card(retries=6):
+        nonlocal uid
+        refreshed_uid = recover_and_reselect(reader, expected_uid=None, retries=retries)
+        if refreshed_uid is None:
+            return False
+        uid = refreshed_uid
+        return True
+
     def ensure_auth(block_num, retries=3):
         """
         인증 실패 시 카드 세션 재동기화 후 재시도한다.
@@ -591,7 +736,10 @@ def cmd_write(filename):
         nonlocal uid
 
         for attempt in range(1, retries + 1):
-            if authenticate(reader, uid, block_num):
+            ok, auth_name, key = authenticate_any(reader, uid, block_num, trailer_map=trailer_map)
+            if ok:
+                if attempt > 1:
+                    print(f"  [재인증] 블록 {block_num:>2}: Key {auth_name} {format_hex(key)}")
                 return True
 
             refreshed_uid = recover_and_reselect(reader, expected_uid=None, retries=4)
@@ -617,13 +765,16 @@ def cmd_write(filename):
 
     # 블록 0이 포함된 경우 카드 타입 감지
     has_block0 = 0 in writable
-    card_type = None  # "gen1a", "cuid", 또는 None
+    card_type = None  # "gen1a", "gen1", "cuid", 또는 None
     if has_block0:
         print(f"  블록 0 포함 → Magic Card 감지 중...")
         # 1) Gen1a 백도어 감지 시도
         if detect_gen1a(reader):
             card_type = "gen1a"
             print(f"  [OK] Gen1a 카드 감지 → 백도어로 블록 0 쓰기")
+        elif read_block_gen1(reader, 0) is not None:
+            card_type = "gen1"
+            print(f"  [OK] Gen1 카드 감지 → unlock40 raw write 사용")
         else:
             # 2) CUID: 일반 인증으로 블록 0 쓰기 가능한지 시도
             card_type = "cuid"
@@ -631,9 +782,8 @@ def cmd_write(filename):
         # 감지 후 카드를 다시 정상 상태로 복원
         stop_auth(reader)
         time.sleep(0.05)
-        reader.Request(reader.PICC_REQIDL)
-        reader.Anticoll()
-        reader.SelectTag(uid)
+        if card_type != "gen1" and not reselect_current_card():
+            print("  [경고] 카드 재선택 실패")
 
     print(f"  쓰는 중... (카드를 움직이지 마세요)\n")
 
@@ -661,10 +811,24 @@ def cmd_write(filename):
                     print(f"  블록  0: 백도어 쓰기 실패")
                     fail += 1
                 # 블록 0 처리 후 카드를 다시 정상 상태로 복원
+                stop_auth(reader)
                 time.sleep(0.05)
-                reader.Request(reader.PICC_REQIDL)
-                reader.Anticoll()
-                reader.SelectTag(uid)
+                if not reselect_current_card(retries=8):
+                    print("  [경고] 블록 0 후 카드 재선택 실패")
+
+            elif card_type == "gen1":
+                success = write_block_gen1_retry(reader, 0, data)
+                if success:
+                    print(f"  블록  0: OK (Gen1 unlock40)")
+                    ok += 1
+                    refresh_uid_after_block0()
+                else:
+                    print(f"  블록  0: 쓰기 실패 (Gen1 unlock40)")
+                    fail += 1
+                stop_auth(reader)
+                time.sleep(0.05)
+                if not reselect_current_card(retries=8):
+                    print("  [경고] 블록 0 후 카드 재선택 실패")
 
             elif card_type == "cuid":
                 # CUID: 일반 인증 후 표준 Write
@@ -691,12 +855,38 @@ def cmd_write(filename):
                 if not block0_ok:
                     stop_auth(reader)
                     time.sleep(0.05)
-                    reader.Request(reader.PICC_REQIDL)
-                    reader.Anticoll()
-                    reader.SelectTag(uid)
+                    if not reselect_current_card(retries=8):
+                        print("  [경고] 블록 0 실패 후 카드 재선택 실패")
             else:
                 print(f"  블록  0: 건너뜀 (Magic Card 아님)")
 
+            continue
+
+        if card_type == "gen1a":
+            success = write_block_gen1a(reader, bnum, data)
+            verify = read_block_gen1a(reader, bnum) if success else None
+            if block_equal(verify, data):
+                print(f"  블록 {bnum:>2}: OK (Gen1a 백도어)")
+                ok += 1
+            else:
+                print(f"  블록 {bnum:>2}: 쓰기 실패 (Gen1a 백도어)")
+                fail += 1
+            stop_auth(reader)
+            time.sleep(0.02)
+            reselect_current_card()
+            continue
+
+        if card_type == "gen1":
+            success = write_block_gen1_retry(reader, bnum, data)
+            if success:
+                print(f"  블록 {bnum:>2}: OK (Gen1 unlock40)")
+                ok += 1
+            else:
+                print(f"  블록 {bnum:>2}: 쓰기 실패 (Gen1 unlock40)")
+                fail += 1
+            stop_auth(reader)
+            time.sleep(0.02)
+            reselect_current_card()
             continue
 
         if not ensure_auth(bnum):
@@ -707,6 +897,12 @@ def cmd_write(filename):
         reader.WriteTag(bnum, data)
 
         # mfrc522-python 0.0.8의 WriteTag는 상태를 반환하지 않으므로 읽기 검증으로 판단
+        stop_auth(reader)
+        time.sleep(0.02)
+        if not reselect_current_card():
+            print(f"  블록 {bnum:>2}: 쓰기 후 카드 재선택 실패")
+            fail += 1
+            continue
         if not ensure_auth(bnum):
             print(f"  블록 {bnum:>2}: 쓰기 후 재인증 실패")
             fail += 1
