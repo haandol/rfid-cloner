@@ -16,6 +16,7 @@ import argparse
 import time
 
 from rfid_clone_v2 import (
+    _append_crc,
     authenticate,
     connect,
     detect_gen1a,
@@ -79,7 +80,7 @@ def read_block0_unlock40(reader):
     if status != reader.MI_OK:
         return None
 
-    status, back_data, _ = _rc522_transceive(reader, [0x30, 0x00])
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, [0x30, 0x00]))
     if status != reader.MI_OK or not back_data:
         return None
     return back_data[:16]
@@ -94,11 +95,11 @@ def probe_write_block0_unlock40(reader, data):
     if status != reader.MI_OK:
         return False
 
-    status, back_data, _ = _rc522_transceive(reader, [0xA0, 0x00])
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, [0xA0, 0x00]))
     if status != reader.MI_OK or not back_data or back_data[0] != 0x0A:
         return False
 
-    status, back_data, _ = _rc522_transceive(reader, data)
+    status, back_data, _ = _rc522_transceive(reader, _append_crc(reader, data))
     if status != reader.MI_OK or not back_data or back_data[0] != 0x0A:
         return False
 
